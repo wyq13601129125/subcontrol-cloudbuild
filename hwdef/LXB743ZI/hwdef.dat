@@ -52,6 +52,7 @@ PB7 I2C1_SDA I2C1
 BARO MS5837 I2C:0:0x76
 
 # ---------------- ADC（电池电压/电流，需外接分压） ----------------
+# 板载无分压电阻，默认关闭电池监测；接好分压后把 MOT/BATT_MONITOR 打开即可
 PC0 BATT_VOLTAGE_SENS ADC1 SCALE(1)
 PC1 BATT_CURRENT_SENS ADC1 SCALE(1)
 define HAL_BATT_VOLT_PIN 10
@@ -97,11 +98,16 @@ PD2  SDMMC1_CMD SDMMC1
 define HAL_OS_FATFS_IO 1
 
 # ---------------- 用户 LED（PG7，低电平点亮） ----------------
+# HAL_GPIO_LED_ON 默认就是 0（低电平点亮），无需重复定义
 PG7 LED0 OUTPUT HIGH GPIO(90)
 
 DMA_PRIORITY S*
 
 define HAL_STORAGE_SIZE 32768
+
+# 参数存储：2MB Flash、128K 扇区，用倒数第二个扇区（14）
+# 缺少这行会导致 "Unable to init Storage backend" 并卡在启动阶段
+STORAGE_FLASH_PAGE 14
 
 # 板载无罗盘：允许外接 I2C 罗盘，默认不做自动旋转
 define AP_COMPASS_PROBING_ENABLED 1
