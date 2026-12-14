@@ -1,5 +1,5 @@
 diff --git a/libraries/AP_Motors/AP_Motors6DOF.cpp b/libraries/AP_Motors/AP_Motors6DOF.cpp
-index d024bab..3bfa3f0 100644
+index d024bab..d5732be 100644
 --- a/libraries/AP_Motors/AP_Motors6DOF.cpp
 +++ b/libraries/AP_Motors/AP_Motors6DOF.cpp
 @@ -15,6 +15,7 @@
@@ -10,138 +10,245 @@ index d024bab..3bfa3f0 100644
   */
  
  #include <AP_BattMonitor/AP_BattMonitor.h>
-@@ -23,6 +24,51 @@
+@@ -23,6 +24,15 @@
  
  extern const AP_HAL::HAL& hal;
  
-+// ============================================================================
-+// ★ Subcontrol: 推进器配置参数宏
-+// 为 THR_n_POSX, THR_n_DIRX 等参数生成 var_info 条目
-+// ============================================================================
-+#define THR_PARAM_DEFS(n, idx_base) \
-+    /* @Param: THR_##n##_POSX */ \
-+    /* @DisplayName: Thruster n Position X */ \
-+    /* @Description: Thruster n mounting position X in NED frame (meters, forward+) */ \
-+    /* @Range: -2.0 2.0 */ \
-+    /* @Increment: 0.01 */ \
-+    /* @User: Standard */ \
-+    AP_GROUPINFO("THR_" #n "_POSX", idx_base+0, AP_Motors6DOF, _thr_pos_x[n-1], (n<=4 ? 0.30f : (n<=8 ? 0.25f : 0.0f))), \
-+    /* @Param: THR_##n##_POSY */ \
-+    AP_GROUPINFO("THR_" #n "_POSY", idx_base+1, AP_Motors6DOF, _thr_pos_y[n-1], (n==1||n==3||n==5||n==7 ? -0.25f : 0.25f)), \
-+    /* @Param: THR_##n##_POSZ */ \
-+    AP_GROUPINFO("THR_" #n "_POSZ", idx_base+2, AP_Motors6DOF, _thr_pos_z[n-1], 0.0f), \
-+    /* @Param: THR_##n##_DIRX */ \
-+    AP_GROUPINFO("THR_" #n "_DIRX", idx_base+3, AP_Motors6DOF, _thr_dir_x[n-1], (n<=4 ? 0.707f : 0.0f)), \
-+    /* @Param: THR_##n##_DIRY */ \
-+    AP_GROUPINFO("THR_" #n "_DIRY", idx_base+4, AP_Motors6DOF, _thr_dir_y[n-1], (n<=4 ? ((n==1||n==3) ? -0.707f : 0.707f) : 0.0f)), \
-+    /* @Param: THR_##n##_DIRZ */ \
-+    AP_GROUPINFO("THR_" #n "_DIRZ", idx_base+5, AP_Motors6DOF, _thr_dir_z[n-1], (n>=5 ? 1.0f : 0.0f)), \
-+    /* @Param: THR_##n##_FMAX */ \
-+    AP_GROUPINFO("THR_" #n "_FMAX", idx_base+6, AP_Motors6DOF, _thr_fmax[n-1], 50.0f), \
-+    /* @Param: THR_##n##_FMIN */ \
-+    AP_GROUPINFO("THR_" #n "_FMIN", idx_base+7, AP_Motors6DOF, _thr_fmin[n-1], -50.0f)
++// 单个推进器的 6 个参数 (MOT_THRn_POS/DIR/FMAX/FMIN/CURVE/RCURVE) 定义在
++// AP_Motors_CA_Thruster::var_info 中 (见 AP_Motors_ControlAlloc.cpp)。
++// 这里只把它们作为嵌套子组挂到 AP_Motors6DOF 的父层。
 +
-+// ★ Subcontrol: 每桨推力曲线指数参数 (按型号标定; 0=用全局 CA_THRUST_CURVE)
-+// 不放进 THR_PARAM_DEFS (避免重排已有参数), 独立挂在索引 84-99
-+#define THR_CURVE_DEFS(n, idx_base) \
-+    /* @Param: THR_##n##_CURVE */ \
-+    /* @DisplayName: Thrust n forward curve exponent */ \
-+    /* @Description: Per-thruster forward thrust curve exponent γ. throttle=(|u|/Fmax)^(1/γ). 0=global CA_THRUST_CURVE. 2=sqrt (thrust∝rpm²). */ \
-+    /* @Range: 0 5 */ \
-+    /* @Increment: 0.1 */ \
-+    /* @User: Calibration */ \
-+    AP_GROUPINFO("THR_" #n "_CURVE", idx_base+0, AP_Motors6DOF, _thr_curve[n-1], 2.0f), \
-+    /* @Param: THR_##n##_RCURVE */ \
-+    /* @DisplayName: Thrust n reverse curve exponent */ \
-+    /* @Description: Per-thruster reverse thrust curve exponent γ. 0=global CA_REVERSE_CURVE. */ \
-+    /* @Range: 0 5 */ \
-+    /* @Increment: 0.1 */ \
-+    /* @User: Calibration */ \
-+    AP_GROUPINFO("THR_" #n "_RCURVE", idx_base+1, AP_Motors6DOF, _thr_rev_curve[n-1], 2.0f)
++// 机型预设编号 (MOT_CA_FRAME)
++#define CA_FRAME_4H2V   0   // 4 水平 + 2 垂直 (6 推)
++#define CA_FRAME_4H4V   1   // 4 水平 + 4 垂直 (8 推, 默认)
++#define CA_FRAME_VEC8   2   // 矢量 8 推 (上下两圈斜置)
 +
  // parameters for the motor class
  const AP_Param::GroupInfo AP_Motors6DOF::var_info[] = {
      AP_NESTEDGROUPINFO(AP_MotorsMulticopter, 0),
-@@ -118,6 +164,78 @@ const AP_Param::GroupInfo AP_Motors6DOF::var_info[] = {
+@@ -118,9 +128,221 @@ const AP_Param::GroupInfo AP_Motors6DOF::var_info[] = {
      // @User: Standard
      AP_GROUPINFO("12_DIRECTION", 13, AP_Motors6DOF, _motor_reverse[11], 1),
  
 +    // ========================================================================
-+    // ★ Subcontrol: 推进器配置参数 (THR_n_*)
-+    // 8 params per thruster × 8 thrusters = 64 params starting at index 14
-+    // 默认值: 标准 4水平+4垂直 布局 (45°外八字)
++    // ★ Subcontrol: 推进器配置 (嵌套参数组)
++    // 每个推进器一个子组, 组内 6 个参数 (POS/DIR/FMAX/FMIN/CURVE/RCURVE),
++    // 在 QGC 中呈现为 MOT_THR1_POS_X ... MOT_THR8_RCURVE。
++    // 用嵌套组而非平铺 64 个索引: AP_Param 单层 group 仅 64 个索引位
++    // (_group_level_shift=6), 且参数名总长受限于 16 字符。
++    //
++    // 每个实例上方的 @Group/@Path 是参数文档工具 (param_parse.py) 的钩子:
++    // 它把父库名 "MOT_" 与 @Group 里的实例前缀拼成 MOT_THR1_ 等, 再到 @Path
++    // 指定的文件里收 @Param 注释。@Path 相对本文件所在目录解析。
++    // 同款写法见 AP_GPS/AP_GPS.cpp 的 @Group: 1_ / @Group: 2_。
 +    // ========================================================================
-+    THR_PARAM_DEFS(1, 14),   // idx 14-21
-+    THR_PARAM_DEFS(2, 22),   // idx 22-29
-+    THR_PARAM_DEFS(3, 30),   // idx 30-37
-+    THR_PARAM_DEFS(4, 38),   // idx 38-45
-+    THR_PARAM_DEFS(5, 46),   // idx 46-53
-+    THR_PARAM_DEFS(6, 54),   // idx 54-61
-+    THR_PARAM_DEFS(7, 62),   // idx 62-69
-+    THR_PARAM_DEFS(8, 70),   // idx 70-77
++    // @Group: THR1_
++    // @Path: AP_Motors_ControlAlloc.cpp
++    AP_SUBGROUPINFO(_thr[0], "THR1_", 14, AP_Motors6DOF, AP_Motors_CA_Thruster),
 +
-+    // ★ Subcontrol: 每桨推力曲线指数 (按型号标定), 索引 84-99 (不重排已有参数)
-+    THR_CURVE_DEFS(1, 84),   // idx 84-85
-+    THR_CURVE_DEFS(2, 86),   // idx 86-87
-+    THR_CURVE_DEFS(3, 88),   // idx 88-89
-+    THR_CURVE_DEFS(4, 90),   // idx 90-91
-+    THR_CURVE_DEFS(5, 92),   // idx 92-93
-+    THR_CURVE_DEFS(6, 94),   // idx 94-95
-+    THR_CURVE_DEFS(7, 96),   // idx 96-97
-+    THR_CURVE_DEFS(8, 98),   // idx 98-99
++    // @Group: THR2_
++    // @Path: AP_Motors_ControlAlloc.cpp
++    AP_SUBGROUPINFO(_thr[1], "THR2_", 15, AP_Motors6DOF, AP_Motors_CA_Thruster),
 +
-+    // @Param: CA_N_THRUSTERS
++    // @Group: THR3_
++    // @Path: AP_Motors_ControlAlloc.cpp
++    AP_SUBGROUPINFO(_thr[2], "THR3_", 16, AP_Motors6DOF, AP_Motors_CA_Thruster),
++
++    // @Group: THR4_
++    // @Path: AP_Motors_ControlAlloc.cpp
++    AP_SUBGROUPINFO(_thr[3], "THR4_", 17, AP_Motors6DOF, AP_Motors_CA_Thruster),
++
++    // @Group: THR5_
++    // @Path: AP_Motors_ControlAlloc.cpp
++    AP_SUBGROUPINFO(_thr[4], "THR5_", 18, AP_Motors6DOF, AP_Motors_CA_Thruster),
++
++    // @Group: THR6_
++    // @Path: AP_Motors_ControlAlloc.cpp
++    AP_SUBGROUPINFO(_thr[5], "THR6_", 19, AP_Motors6DOF, AP_Motors_CA_Thruster),
++
++    // @Group: THR7_
++    // @Path: AP_Motors_ControlAlloc.cpp
++    AP_SUBGROUPINFO(_thr[6], "THR7_", 20, AP_Motors6DOF, AP_Motors_CA_Thruster),
++
++    // @Group: THR8_
++    // @Path: AP_Motors_ControlAlloc.cpp
++    AP_SUBGROUPINFO(_thr[7], "THR8_", 21, AP_Motors6DOF, AP_Motors_CA_Thruster),
++
++    // @Param: CA_NTHRUST
 +    // @DisplayName: Number of thrusters for control allocation
-+    // @Description: Number of active thrusters when using CUSTOM frame. Only THR_1_* through THR_CA_N_THRUSTERS_* are used.
++    // @Description: Number of active thrusters when using CUSTOM frame. Only MOT_THR1_* through MOT_THR8_* are used.
 +    // @Range: 0 8
 +    // @Increment: 1
 +    // @User: Standard
-+    AP_GROUPINFO("CA_N_THRUSTERS", 78, AP_Motors6DOF, _ca_n_thrusters, 8),
++    // @RebootRequired: True
++    AP_GROUPINFO("CA_NTHRUST", 22, AP_Motors6DOF, _ca_n_thrusters, 8),
 +
 +    // @Param: CA_CG_X
-+    // @DisplayName: Center of Gravity X offset
-+    // @Description: CG position X in NED frame (meters, forward+). Affects torque calculation.
++    // @DisplayName: Center of gravity offset X
++    // @Description: X position of the center of gravity relative to the origin, in NED body frame. Positive X is forward. Used as the torque reference point when building the control allocation matrix.
++    // @Units: m
 +    // @Range: -1.0 1.0
 +    // @Increment: 0.01
 +    // @User: Standard
-+    AP_GROUPINFO("CA_CG_X", 79, AP_Motors6DOF, _ca_cg_x, 0.0f),
++    // @RebootRequired: True
 +
 +    // @Param: CA_CG_Y
-+    // @DisplayName: Center of Gravity Y offset
-+    // @Description: CG position Y in NED frame (meters, right+). Affects torque calculation.
++    // @DisplayName: Center of gravity offset Y
++    // @Description: Y position of the center of gravity relative to the origin, in NED body frame. Positive Y is to the right. Used as the torque reference point when building the control allocation matrix.
++    // @Units: m
 +    // @Range: -1.0 1.0
-+    AP_GROUPINFO("CA_CG_Y", 80, AP_Motors6DOF, _ca_cg_y, 0.0f),
++    // @Increment: 0.01
++    // @User: Standard
++    // @RebootRequired: True
 +
 +    // @Param: CA_CG_Z
-+    // @DisplayName: Center of Gravity Z offset
-+    // @Description: CG position Z in NED frame (meters, down+). Affects torque calculation.
++    // @DisplayName: Center of gravity offset Z
++    // @Description: Z position of the center of gravity relative to the origin, in NED body frame. Positive Z is down. Used as the torque reference point when building the control allocation matrix.
++    // @Units: m
 +    // @Range: -1.0 1.0
-+    AP_GROUPINFO("CA_CG_Z", 81, AP_Motors6DOF, _ca_cg_z, 0.0f),
++    // @Increment: 0.01
++    // @User: Standard
++    // @RebootRequired: True
++    AP_GROUPINFO("CA_CG", 23, AP_Motors6DOF, _ca_cg, 0.0f),
 +
-+    // @Param: CA_THRUST_CURVE
++    // @Param: CA_CURVE_F
 +    // @DisplayName: Thrust curve exponent (forward)
-+    // @Description: Power-law exponent γ mapping thruster force to throttle:
-+    //   throttle = sign(u)·(|u|/F_max)^(1/γ). Thruster thrust in water is ~∝RPM²,
-+    //   so γ=2 (default) gives throttle = √(u/F_max), linearizing the thrust response.
-+    //   Set γ=1 to disable (linear). Lower γ softens, higher γ sharpens low-end thrust.
++    // @Description: Power-law exponent gamma mapping thruster force to throttle: throttle = sign(u)*(|u|/F_max)^(1/gamma). Thruster thrust in water is proportional to RPM^2, so gamma=2 (default) gives throttle = sqrt(u/F_max), linearizing the thrust response. Set to 1 to disable. Per-thruster MOT_THRn_CURVE overrides this when non-zero.
 +    // @Range: 0.5 5.0
 +    // @Increment: 0.1
-+    // @User: Calibration
-+    AP_GROUPINFO("CA_THRUST_CURVE", 82, AP_Motors6DOF, _ca_thrust_curve, 2.0f),
++    // @User: Advanced
++    AP_GROUPINFO("CA_CURVE_F", 24, AP_Motors6DOF, _ca_curve_f, 2.0f),
 +
-+    // @Param: CA_REVERSE_CURVE
++    // @Param: CA_CURVE_R
 +    // @DisplayName: Thrust curve exponent (reverse)
-+    // @Description: Same as CA_THRUST_CURVE but for reverse thrust. Set separately
-+    //   if the propeller produces different thrust when running in reverse.
++    // @Description: Same as MOT_CA_CURVE_F but applied to reverse thrust. Set separately if the propeller produces different thrust when running in reverse. Per-thruster MOT_THRn_RCURVE overrides this when non-zero.
 +    // @Range: 0.5 5.0
 +    // @Increment: 0.1
-+    // @User: Calibration
-+    AP_GROUPINFO("CA_REVERSE_CURVE", 83, AP_Motors6DOF, _ca_reverse_curve, 2.0f),
++    // @User: Advanced
++    AP_GROUPINFO("CA_CURVE_R", 25, AP_Motors6DOF, _ca_curve_r, 2.0f),
++
++    // @Param: CA_FRAME
++    // @DisplayName: Thruster layout preset
++    // @Description: Selects which preset thruster geometry is preloaded into MOT_THR1_* .. MOT_THR8_* and the default MOT_CA_NTHRUST: 0 = 4 horizontal + 2 vertical (6 thrusters), 1 = 4 horizontal + 4 vertical (8 thrusters), 2 = vectored 8 (two tilted rings of 4). Only parameters that were never written take the preset values; values already saved from the ground station are kept, so re-apply the defaults manually if you switch the preset on a configured vehicle. Reboot after changing.
++    // @Values: 0:4H+2V,1:4H+4V,2:Vectored8
++    // @User: Advanced
++    // @RebootRequired: True
++    AP_GROUPINFO("CA_FRAME", 26, AP_Motors6DOF, _ca_frame, 1),
++
++    // @Param: CA_METHOD
++    // @DisplayName: Saturation allocation method
++    // @Description: How to handle commands that exceed what the thrusters can deliver. 0 = scale all thrusters by the same factor (direction exactly preserved, but the first thruster to saturate caps the magnitude and the rest are under-used), 2 = direction-max (default: direction exactly preserved, every thruster's headroom is used so the magnitude reaches the hardware limit; among equal magnitude the minimum-norm solution is chosen to avoid pointless opposing thrust), 1 = bounded minimum-norm (keep the exact command whenever achievable, otherwise scale; conservative fallback with no internal cancellation). All modes preserve the commanded direction.
++    // @Values: 0:Scale,1:Bounded,2:DirectionMax
++    // @User: Advanced
++    // @RebootRequired: True
++    AP_GROUPINFO("CA_METHOD", 27, AP_Motors6DOF, _ca_method, 2),
++
++    // indexes 26-63 reserved for future control-allocation parameters
 +
      AP_GROUPEND
  };
  
-@@ -128,6 +246,8 @@ void AP_Motors6DOF::setup_motors(motor_frame_class frame_class, motor_frame_type
++// 按名字给单个推进器参数设默认值, 例如 ("MOT_THR1_POS_X", 0.30f)
++static void set_thruster_default(uint8_t index, const char *suffix, float value)
++{
++    char name[32];
++    hal.util->snprintf(name, sizeof(name), "MOT_THR%u_%s", (unsigned)(index + 1), suffix);
++    AP_Param::set_default_by_name(name, value);
++}
++
++// ---- 机型预设几何表 (NED: X 前, Y 右, Z 下; 位置相对重心, 单位 m) ----
++struct CaFrameThruster {
++    float px, py, pz;       // 安装位置
++    float dx, dy, dz;       // 推力方向 (内部会归一化)
++};
++
++// 0) 4 水平 (45° 外八字, 0.30×0.25) + 2 垂直 (左右并排)
++//    对齐 ArduSub 官方 VECTORED 机架 (FRAME_CONFIG=1, BlueROV2):
++//    两垂推同转=升沉、差转=横滚, 俯仰靠浮心被动稳定 (官方标注可控轴 R/Y/Z/F/L)
++static const CaFrameThruster k_ca_frame_4h2v[6] = {
++    { 0.30f, -0.25f, 0.0f,  0.707f, -0.707f, 0.0f},
++    { 0.30f,  0.25f, 0.0f,  0.707f,  0.707f, 0.0f},
++    {-0.30f, -0.25f, 0.0f,  0.707f, -0.707f, 0.0f},
++    {-0.30f,  0.25f, 0.0f,  0.707f,  0.707f, 0.0f},
++    { 0.0f,  -0.20f, 0.0f,  0.0f,    0.0f,   1.0f},
++    { 0.0f,   0.20f, 0.0f,  0.0f,    0.0f,   1.0f},
++};
++
++// 1) 4 水平 (45° 外八字) + 4 垂直 (0.25×0.20)
++static const CaFrameThruster k_ca_frame_4h4v[8] = {
++    { 0.30f, -0.25f, 0.0f,  0.707f, -0.707f, 0.0f},
++    { 0.30f,  0.25f, 0.0f,  0.707f,  0.707f, 0.0f},
++    {-0.30f, -0.25f, 0.0f,  0.707f, -0.707f, 0.0f},
++    {-0.30f,  0.25f, 0.0f,  0.707f,  0.707f, 0.0f},
++    { 0.25f, -0.20f, 0.0f,  0.0f,    0.0f,   1.0f},
++    { 0.25f,  0.20f, 0.0f,  0.0f,    0.0f,   1.0f},
++    {-0.25f, -0.20f, 0.0f,  0.0f,    0.0f,   1.0f},
++    {-0.25f,  0.20f, 0.0f,  0.0f,    0.0f,   1.0f},
++};
++
++// 2) 矢量 8: 上下两圈各 4 (R=0.32, z=∓0.10), 向下倾 45°, 上下圈反相扭转 ±45°
++//    上圈方向角 = 方位角+45°, 下圈 = 方位角-45° → 水平分量 ±0.707, 垂向 0.707
++//    注: 扭转是必须的, 否则 r×d 的 z 分量恒为 0, 偏航不可控 (秩只有 5)
++static const CaFrameThruster k_ca_frame_vec8[8] = {
++    { 0.226f,  0.226f, -0.10f,  0.0f,   0.707f, 0.707f},   // 上圈 方位45°
++    {-0.226f,  0.226f, -0.10f, -0.707f, 0.0f,   0.707f},   // 上圈 方位135°
++    {-0.226f, -0.226f, -0.10f,  0.0f,  -0.707f, 0.707f},   // 上圈 方位225°
++    { 0.226f, -0.226f, -0.10f,  0.707f, 0.0f,   0.707f},   // 上圈 方位315°
++    { 0.226f,  0.226f,  0.10f,  0.707f, 0.0f,   0.707f},   // 下圈 方位45°
++    {-0.226f,  0.226f,  0.10f,  0.0f,   0.707f, 0.707f},   // 下圈 方位135°
++    {-0.226f, -0.226f,  0.10f, -0.707f, 0.0f,   0.707f},   // 下圈 方位225°
++    { 0.226f, -0.226f,  0.10f,  0.0f,  -0.707f,  0.707f},  // 下圈 方位315°
++};
++
++// 该机型的推进器数量
++static uint8_t ca_frame_thruster_count(int8_t frame)
++{
++    return (frame == CA_FRAME_4H2V) ? 6 : 8;
++}
++
++// ★ Subcontrol: 按机型预置出厂默认几何
++// AP_ParamT::set_default() 只在参数"从未被存过"时才改值, 所以:
++//   - 新板子 / 擦除参数后        → 得到该机型的默认布局
++//   - 用户已在 QGC 里改动并保存  → 存值优先, 这里不会覆盖
++// 注: B 矩阵与伪逆只在 setup_motors() 里算一次, 改布局参数后需重启生效。
++static void set_custom_frame_thruster_defaults(int8_t frame)
++{
++    const CaFrameThruster *tbl = k_ca_frame_4h4v;
++    if (frame == CA_FRAME_4H2V) {
++        tbl = k_ca_frame_4h2v;
++    } else if (frame == CA_FRAME_VEC8) {
++        tbl = k_ca_frame_vec8;
++    }
++
++    const uint8_t n = ca_frame_thruster_count(frame);
++
++    // 推进器数量的默认值也随机型走 (用户存过的值优先)
++    AP_Param::set_default_by_name("MOT_CA_NTHRUST", (float)n);
++
++    for (uint8_t i = 0; i < CA_PARAM_THRUSTERS; i++) {
++        // 超出该机型数量的推进器不填位置/方向, 避免切换机型时留下旧几何
++        if (i < n) {
++            set_thruster_default(i, "POS_X", tbl[i].px);
++            set_thruster_default(i, "POS_Y", tbl[i].py);
++            set_thruster_default(i, "POS_Z", tbl[i].pz);
++            set_thruster_default(i, "DIR_X", tbl[i].dx);
++            set_thruster_default(i, "DIR_Y", tbl[i].dy);
++            set_thruster_default(i, "DIR_Z", tbl[i].dz);
++        }
++
++        set_thruster_default(i, "FMAX", 50.0f);
++        set_thruster_default(i, "FMIN", -50.0f);
++
++        // 推力曲线指数: 0 = 用全局 MOT_CA_CURVE_F / _R
++        set_thruster_default(i, "CURVE", 0.0f);
++        set_thruster_default(i, "RCURVE", 0.0f);
++    }
++}
++
+ void AP_Motors6DOF::setup_motors(motor_frame_class frame_class, motor_frame_type frame_type)
+ {
+     // remove existing motors
+@@ -128,6 +350,8 @@ void AP_Motors6DOF::setup_motors(motor_frame_class frame_class, motor_frame_type
          remove_motor(i);
      }
  
@@ -150,7 +257,7 @@ index d024bab..3bfa3f0 100644
      // hard coded config for supported frames
      switch ((sub_frame_t)frame_class) {
          //                 Motor #              Roll Factor     Pitch Factor    Yaw Factor      Throttle Factor     Forward Factor      Lateral Factor  Testing Order
-@@ -176,8 +296,72 @@ void AP_Motors6DOF::setup_motors(motor_frame_class frame_class, motor_frame_type
+@@ -176,8 +400,91 @@ void AP_Motors6DOF::setup_motors(motor_frame_class frame_class, motor_frame_type
          break;
  
      case SUB_FRAME_CUSTOM:
@@ -159,53 +266,72 @@ index d024bab..3bfa3f0 100644
 +        // ★ Subcontrol: 使用通用控制分配矩阵
 +        _frame_class_string = "CUSTOM";
 +        _use_control_alloc = true;
++
++        // 按机型预置默认布局 (仅对"从未存过值"的参数生效, QGC 里改过的一律保留)
++        set_custom_frame_thruster_defaults(_ca_frame);
 +        {
 +            // 从参数读取推进器配置
 +            uint8_t n = (uint8_t)_ca_n_thrusters;
-+            if (n > AP_MOTORS_MAX_NUM_MOTORS) n = AP_MOTORS_MAX_NUM_MOTORS;
-+            if (n == 0) n = 8; // 默认8推进器
++            if (n > CA_PARAM_THRUSTERS) {
++                // 参数表目前只暴露 CA_PARAM_THRUSTERS 组, 多出的读不到配置
++                hal.console->printf("ControlAlloc: CA_NTHRUST %u > %u, clamped\n",
++                                    (unsigned)n, (unsigned)CA_PARAM_THRUSTERS);
++                n = CA_PARAM_THRUSTERS;
++            }
++            if (n == 0) {
++                n = CA_PARAM_THRUSTERS;   // 未配置时按 8 桨
++            }
 +
-+            ThrusterConfig thrusters[CA_MAX_THRUSTERS];
-+            memset(thrusters, 0, sizeof(thrusters));
++            // 机型预设的推进器数与实际数量不一致时给出提示 (仍按实际数量建矩阵)
++            const uint8_t n_frame = ca_frame_thruster_count(_ca_frame);
++            if (n != n_frame) {
++                hal.console->printf("ControlAlloc: FRAME=%d expects %u thrusters, "
++                                    "CA_NTHRUST=%u\n",
++                                    (int)_ca_frame, (unsigned)n_frame, (unsigned)n);
++            }
++
++            // 直接往分配器的内部缓冲里填, 不在栈上另开一份:
++            // ArduPilot 用 -Wframe-larger-than=1300 卡栈帧, 8 份 ThrusterConfig
++            // 共 736 B, 摆在 setup_motors 栈上会让它超限, 编译期 -Werror 就失败。
++            // 缓冲不再预先清零, 所以每项的 9 个字段必须全部写到。
++            ThrusterConfig *cfg = _ca_matrix.config_buffer();
 +
 +            for (uint8_t i = 0; i < n; i++) {
 +                // 推进器名称
-+                hal.util->snprintf(thrusters[i].name, 32, "THR_%d", i+1);
++                hal.util->snprintf(cfg[i].name, sizeof(cfg[i].name), "THR_%u", (unsigned)(i+1));
 +
-+                // 安装位置 (NED, 米)
-+                thrusters[i].position.x = _thr_pos_x[i];
-+                thrusters[i].position.y = _thr_pos_y[i];
-+                thrusters[i].position.z = _thr_pos_z[i];
-+
-+                // 推力方向 (单位向量, 内部自动归一化)
-+                thrusters[i].direction.x = _thr_dir_x[i];
-+                thrusters[i].direction.y = _thr_dir_y[i];
-+                thrusters[i].direction.z = _thr_dir_z[i];
++                // 安装位置 / 推力方向 (NED; 方向在 config_commit() 里自动归一化)
++                cfg[i].position = _thr[i].pos.get();
++                cfg[i].direction = _thr[i].dir.get();
 +
 +                // 推力限制 (牛顿)
-+                thrusters[i].max_force = _thr_fmax[i];
-+                thrusters[i].min_force = _thr_fmin[i];
++                cfg[i].max_force = _thr[i].fmax;
++                cfg[i].min_force = _thr[i].fmin;
 +
-+                // 推力曲线指数 (按型号标定; 0=用全局 CA_THRUST_CURVE)
-+                thrusters[i].thrust_curve = _thr_curve[i];
-+                thrusters[i].reverse_curve = _thr_rev_curve[i];
++                // 推力曲线指数: 逐桨为 0 时回退到全局
++                const float curve = _thr[i].curve;
++                const float rcurve = _thr[i].rcurve;
++                cfg[i].thrust_curve = (curve > 0.0f) ? curve : (float)_ca_curve_f;
++                cfg[i].reverse_curve = (rcurve > 0.0f) ? rcurve : (float)_ca_curve_r;
 +
-+                // 方向标志 (从 _motor_reverse 读取已有参数)
-+                thrusters[i].reverse = (_motor_reverse[i] < 0) ? 1 : 0;
++                // 旋向标志: 复用已有的 MOT_n_DIRECTION, 翻转整根 B 矩阵列
++                cfg[i].reverse = (_motor_reverse[i] < 0) ? 1 : 0;
 +
-+                // 分组
-+                if (i < 4) {
-+                    hal.util->snprintf(thrusters[i].group, 16, "horizontal");
-+                } else {
-+                    hal.util->snprintf(thrusters[i].group, 16, "vertical");
-+                }
++                // 分组 (仅日志/诊断用)
++                hal.util->snprintf(cfg[i].group, sizeof(cfg[i].group), "%s",
++                                   (i < 4) ? "horizontal" : "vertical");
 +            }
 +
-+            // CG 偏移
-+            Vector3f cg(_ca_cg_x, _ca_cg_y, _ca_cg_z);
++            // CG 偏移 (NED, 相对机体原点)
++            const Vector3f cg = _ca_cg.get();
 +
-+            // 初始化控制分配矩阵 (构建 B 矩阵 + 计算伪逆)
-+            _ca_matrix.init(thrusters, n, cg);
++            // 提交配置并初始化控制分配矩阵 (构建 B 矩阵 + 计算伪逆)
++            _ca_matrix.config_commit(n, cg);
++            if (!_ca_matrix.is_ready()) {
++                // 布局奇异 (B·B^T 不可逆): 停用分配, 输出回到最小值而不是乱转
++                _use_control_alloc = false;
++                return;
++            }
 +
 +            // 注册电机输出 (使用与传统模式相同的电机, 但分配由 _ca_matrix 控制)
 +            for (uint8_t i = 0; i < n; i++) {
@@ -219,13 +345,13 @@ index d024bab..3bfa3f0 100644
 +            ControlAllocDiagnosis diag;
 +            _ca_matrix.diagnose(diag);
 +            hal.console->printf("ControlAlloc: %d thrusters, rank=%d/6, cond=%.1f, quality=%d/100\n",
-+                n, diag.rank, (double)diag.condition_number, diag.quality_score);
++                (int)n, (int)diag.rank, (double)diag.condition_number, (int)diag.quality_score);
 +        }
 +        break;
  
      case SUB_FRAME_SIMPLEROV_3:
          _frame_class_string = "SIMPLEROV_3";
-@@ -219,7 +403,6 @@ void AP_Motors6DOF::output_min()
+@@ -219,7 +526,6 @@ void AP_Motors6DOF::output_min()
      limit.set_throttle(false);
  
      // fill the motor_out[] array for HIL use and send minimum value to each motor
@@ -233,7 +359,7 @@ index d024bab..3bfa3f0 100644
      for (i=0; i<AP_MOTORS_MAX_NUM_MOTORS; i++) {
          if (motor_enabled[i]) {
              rc_write(i, 1500);
-@@ -242,7 +425,6 @@ void AP_Motors6DOF::output_to_motors()
+@@ -242,7 +548,6 @@ void AP_Motors6DOF::output_to_motors()
      switch (_spool_state) {
      case SpoolState::SHUT_DOWN:
          // sends minimum values out to the motors
@@ -241,7 +367,7 @@ index d024bab..3bfa3f0 100644
          for (i=0; i<AP_MOTORS_MAX_NUM_MOTORS; i++) {
              if (motor_enabled[i]) {
                  motor_out[i] = 1500;
-@@ -283,11 +465,14 @@ float AP_Motors6DOF::get_current_limit_max_throttle()
+@@ -283,11 +588,14 @@ float AP_Motors6DOF::get_current_limit_max_throttle()
  }
  
  // output_armed - sends commands to the motors
@@ -259,7 +385,7 @@ index d024bab..3bfa3f0 100644
      if ((sub_frame_t)_active_frame_class == SUB_FRAME_VECTORED) {
          output_armed_stabilizing_vectored();
      } else if ((sub_frame_t)_active_frame_class == SUB_FRAME_VECTORED_6DOF) {
-@@ -308,8 +493,8 @@ void AP_Motors6DOF::output_armed_stabilizing()
+@@ -308,8 +616,8 @@ void AP_Motors6DOF::output_armed_stabilizing()
          forward_thrust = _forward_in;
          lateral_thrust = _lateral_in;
  
@@ -270,7 +396,7 @@ index d024bab..3bfa3f0 100644
  
          // initialize limits flags
          limit.set_all(false);
-@@ -330,12 +515,10 @@ void AP_Motors6DOF::output_armed_stabilizing()
+@@ -330,12 +638,10 @@ void AP_Motors6DOF::output_armed_stabilizing()
                  rpy_out[i] = roll_thrust * _roll_factor[i] +
                               pitch_thrust * _pitch_factor[i] +
                               yaw_thrust * _yaw_factor[i];
@@ -283,7 +409,7 @@ index d024bab..3bfa3f0 100644
          for (i=0; i<AP_MOTORS_MAX_NUM_MOTORS; i++) {
              if (motor_enabled[i]) {
                  linear_out[i] = throttle_thrust * _throttle_factor[i] +
-@@ -355,20 +538,15 @@ void AP_Motors6DOF::output_armed_stabilizing()
+@@ -355,20 +661,15 @@ void AP_Motors6DOF::output_armed_stabilizing()
  #if AP_BATTERY_ENABLED
      const AP_BattMonitor &battery = AP::battery();
  
@@ -304,7 +430,7 @@ index d024bab..3bfa3f0 100644
      float predicted_current_ratio = predicted_current / _batt_current_max;
      _batt_current_last = _batt_current;
  
-@@ -389,19 +567,120 @@ void AP_Motors6DOF::output_armed_stabilizing()
+@@ -389,19 +690,130 @@ void AP_Motors6DOF::output_armed_stabilizing()
      }
  }
  
@@ -316,11 +442,19 @@ index d024bab..3bfa3f0 100644
 +// 使用通用的 Moore-Penrose 伪逆矩阵进行推力分配
 +void AP_Motors6DOF::output_armed_stabilizing_custom()
 +{
++    // 归一化控制输入不驱动任何 limit 标志 (限制由分配矩阵的饱和处理体现)
++    limit.set_all(false);
++
 +    uint8_t n = _ca_matrix.get_num_thrusters();
-+    if (n == 0) return;
++    if (n == 0 || !_ca_matrix.is_ready()) {
++        // 分配不可用: 必须清零, 否则沿用上周期残值
++        for (uint8_t i = 0; i < AP_MOTORS_MAX_NUM_MOTORS; i++) {
++            _thrust_rpyt_out[i] = 0.0f;
++        }
++        return;
++    }
 +
 +    // 从飞行控制器获取 6-DOF 期望力/力矩 (归一化到 -1..1)
-+    // 映射到物理力/力矩: 乘以最大推力/力矩
 +    float roll_thrust    = (_roll_in + _roll_in_ff);
 +    float pitch_thrust   = (_pitch_in + _pitch_in_ff);
 +    float yaw_thrust     = (_yaw_in + _yaw_in_ff);
@@ -338,24 +472,26 @@ index d024bab..3bfa3f0 100644
 +        limit.throttle_upper = true;
 +    }
 +
-+    // 将归一化控制输入映射为 6-DOF 力/力矩向量 tau
++    // 将归一化控制输入 (-1..1) 映射为 6-DOF 力/力矩向量 tau
 +    // tau = [Fx, Fy, Fz, Mx, My, Mz]  (NED, N / N·m)
-+    // 注意: 此处使用各推进器总能力的 1/2 作为最大期望值
-+    const float max_force_per_axis  = 200.0f;   // 单轴最大推力 (N)
-+    const float max_torque_per_axis = 50.0f;    // 单轴最大力矩 (N·m)
-+
-+    float tau[6];
-+    tau[0] = forward_thrust  * max_force_per_axis;   // Fx (Surge)
-+    tau[1] = lateral_thrust  * max_force_per_axis;   // Fy (Sway)
-+    tau[2] = throttle_thrust * max_force_per_axis;   // Fz (Heave)
-+    tau[3] = roll_thrust     * max_torque_per_axis;  // Mx (Roll)
-+    tau[4] = pitch_thrust    * max_torque_per_axis;  // My (Pitch)
-+    tau[5] = yaw_thrust      * max_torque_per_axis;  // Mz (Yaw)
++    // 各轴可用能力由 B 矩阵和各桨 FMAX/FMIN 自动算出 (见 update_axis_limits),
++    // 因此换布局后无需人工整定归一化系数
++    float tau[6] = {0.0f};
++    tau[0] = _ca_matrix.normalised_to_tau(0, forward_thrust);   // Fx (Surge)
++    tau[1] = _ca_matrix.normalised_to_tau(1, lateral_thrust);   // Fy (Sway)
++    tau[2] = _ca_matrix.normalised_to_tau(2, throttle_thrust);  // Fz (Heave)
++    tau[3] = _ca_matrix.normalised_to_tau(3, roll_thrust);      // Mx (Roll)
++    tau[4] = _ca_matrix.normalised_to_tau(4, pitch_thrust);     // My (Pitch)
++    tau[5] = _ca_matrix.normalised_to_tau(5, yaw_thrust);       // Mz (Yaw)
 +
 +    // ★ 核心: 使用通用控制分配矩阵将 tau 分配到各推进器
-+    // RPI 方法: 迭代处理饱和, 保持力矩方向
++    // MOT_CA_METHOD 选择饱和策略 (三种都保证方向不变):
++    //   0 = 等比缩放: 全体按同一比例缩小, 幅值最保守
++    //   1 = 带界最小范数 (默认): 命令可达就精确执行, 不可达才缩放
++    //   2 = 方向最大: 保持方向, 用未饱和桨的余量把幅值榨到极限
++    //       (只在冗余布局上有增益, 如矢量 8 推; 台架验证后再切换)
 +    float u[CA_MAX_THRUSTERS];
-+    _ca_matrix.allocate(tau, u, 1);  // method=1: RPI
++    _ca_matrix.allocate(tau, u, (uint8_t)_ca_method);
 +
 +    // 将推力(牛顿)转换为油门(-1..1)，并用推力曲线反函数补偿非线性
 +    //   throttle = sign(u)·(|u|/F_i_max)^(1/γ)
@@ -365,17 +501,17 @@ index d024bab..3bfa3f0 100644
 +    // 现在除以该推进器自身在该方向的极限力，再按可调指数 γ 反解油门。
 +    for (uint8_t i = 0; i < n; i++) {
 +        // 该方向的最大推力幅值 (FMIN 为负值，取幅值)
-+        float f_i = (u[i] >= 0.0f) ? _thr_fmax[i] : -_thr_fmin[i];
-+        // 每桨推力曲线指数 (按型号标定); ≤0 则退回全局参数，再退 2.0
-+        float gamma = (u[i] >= 0.0f) ? _thr_curve[i] : _thr_rev_curve[i];
++        const float f_i = (u[i] >= 0.0f) ? (float)_thr[i].fmax : -(float)_thr[i].fmin;
++        // 每桨推力曲线指数 (按型号标定); 0 则退回全局参数，再退 2.0
++        float gamma = (u[i] >= 0.0f) ? (float)_thr[i].curve : (float)_thr[i].rcurve;
 +        if (gamma <= 0.0f) {
-+            gamma = (u[i] >= 0.0f) ? _ca_thrust_curve : _ca_reverse_curve;
++            gamma = (u[i] >= 0.0f) ? (float)_ca_curve_f : (float)_ca_curve_r;
 +        }
 +        if (gamma <= 0.0f) {
 +            gamma = 2.0f;
 +        }
 +
-+        if (f_i <= 0.0f || gamma <= 0.0f || u[i] == 0.0f) {
++        if (f_i <= 0.0f || u[i] == 0.0f) {
 +            _thrust_rpyt_out[i] = 0.0f;
 +        } else {
 +            float ratio = constrain_float(fabsf(u[i]) / f_i, 0.0f, 1.0f);
@@ -436,7 +572,7 @@ index d024bab..3bfa3f0 100644
  
      roll_thrust = (_roll_in + _roll_in_ff);
      pitch_thrust = (_pitch_in + _pitch_in_ff);
-@@ -410,24 +689,20 @@ void AP_Motors6DOF::output_armed_stabilizing_vectored()
+@@ -410,24 +822,20 @@ void AP_Motors6DOF::output_armed_stabilizing_vectored()
      forward_thrust = _forward_in;
      lateral_thrust = _lateral_in;
  
@@ -463,7 +599,7 @@ index d024bab..3bfa3f0 100644
      for (i=0; i<AP_MOTORS_MAX_NUM_MOTORS; i++) {
          if (motor_enabled[i]) {
              rpy_out[i] = roll_thrust * _roll_factor[i] +
-@@ -442,29 +717,20 @@ void AP_Motors6DOF::output_armed_stabilizing_vectored()
+@@ -442,29 +850,20 @@ void AP_Motors6DOF::output_armed_stabilizing_vectored()
      }
      int8_t forward_coupling_direction[] = {-1,-1,1,1,0,0,0,0,0,0,0,0};
  
@@ -493,7 +629,7 @@ index d024bab..3bfa3f0 100644
      for (i=0; i<AP_MOTORS_MAX_NUM_MOTORS; i++) {
          if (motor_enabled[i]) {
              _thrust_rpyt_out[i] = constrain_float(_motor_reverse[i]*(rpy_out[i] + linear_out[i]), -1.0f, 1.0f);
-@@ -472,17 +738,16 @@ void AP_Motors6DOF::output_armed_stabilizing_vectored()
+@@ -472,17 +871,16 @@ void AP_Motors6DOF::output_armed_stabilizing_vectored()
      }
  }
  
@@ -519,7 +655,7 @@ index d024bab..3bfa3f0 100644
  
      roll_thrust = (_roll_in + _roll_in_ff);
      pitch_thrust = (_pitch_in + _pitch_in_ff);
-@@ -491,20 +756,17 @@ void AP_Motors6DOF::output_armed_stabilizing_vectored_6dof()
+@@ -491,20 +889,17 @@ void AP_Motors6DOF::output_armed_stabilizing_vectored_6dof()
      forward_thrust = _forward_in;
      lateral_thrust = _lateral_in;
  
@@ -542,7 +678,7 @@ index d024bab..3bfa3f0 100644
      if (throttle_thrust >= _throttle_thrust_max) {
          throttle_thrust = _throttle_thrust_max;
          limit.throttle_upper = true;
-@@ -512,8 +774,7 @@ void AP_Motors6DOF::output_armed_stabilizing_vectored_6dof()
+@@ -512,8 +907,7 @@ void AP_Motors6DOF::output_armed_stabilizing_vectored_6dof()
  
      throttle_thrust = constrain_float(throttle_thrust, -1.0f, _max_throttle);
  
@@ -552,7 +688,7 @@ index d024bab..3bfa3f0 100644
      for (i=0; i<AP_MOTORS_MAX_NUM_MOTORS; i++) {
          if (motor_enabled[i]) {
              rpt_out[i] = roll_thrust * _roll_factor[i] +
-@@ -525,9 +786,7 @@ void AP_Motors6DOF::output_armed_stabilizing_vectored_6dof()
+@@ -525,9 +919,7 @@ void AP_Motors6DOF::output_armed_stabilizing_vectored_6dof()
          }
      }
  
@@ -563,7 +699,7 @@ index d024bab..3bfa3f0 100644
      for (i=0; i<AP_MOTORS_MAX_NUM_MOTORS; i++) {
          if (motor_enabled[i]) {
              yfl_out[i] = yaw_thrust * _yaw_factor[i] +
-@@ -539,7 +798,6 @@ void AP_Motors6DOF::output_armed_stabilizing_vectored_6dof()
+@@ -539,7 +931,6 @@ void AP_Motors6DOF::output_armed_stabilizing_vectored_6dof()
          }
      }
  
@@ -572,7 +708,7 @@ index d024bab..3bfa3f0 100644
          if (motor_enabled[i]) {
              _thrust_rpyt_out[i] = constrain_float(_motor_reverse[i]*(rpt_out[i]/rpt_max + yfl_out[i]/yfl_max),-1.0f,1.0f);
 diff --git a/libraries/AP_Motors/AP_Motors6DOF.h b/libraries/AP_Motors/AP_Motors6DOF.h
-index 9ca0f97..6725277 100644
+index 9ca0f97..8b9147e 100644
 --- a/libraries/AP_Motors/AP_Motors6DOF.h
 +++ b/libraries/AP_Motors/AP_Motors6DOF.h
 @@ -1,5 +1,8 @@
@@ -614,53 +750,45 @@ index 9ca0f97..6725277 100644
  
      // Parameters
      AP_Int8             _motor_reverse[AP_MOTORS_MAX_NUM_MOTORS];
-@@ -76,4 +88,40 @@ protected:
+@@ -76,4 +88,32 @@ protected:
      // current limiting
      float _output_limited = 1.0f;
      float _batt_current_last = 0.0f;
 +
 +    // ★ Subcontrol: 通用控制分配矩阵 + 推进器配置参数
 +    ControlAllocationMatrix _ca_matrix;
-+    bool _use_control_alloc;
++    bool _use_control_alloc = false;
 +
-+    // 推进器位置参数 (NED坐标系, 米)
-+    AP_Float _thr_pos_x[AP_MOTORS_MAX_NUM_MOTORS];
-+    AP_Float _thr_pos_y[AP_MOTORS_MAX_NUM_MOTORS];
-+    AP_Float _thr_pos_z[AP_MOTORS_MAX_NUM_MOTORS];
++    // 每推进器参数组 (MOT_THR1_* .. MOT_THR8_*), 只前 CA_PARAM_THRUSTERS 个注册进
++    // var_info; 数组按 AP_MOTORS_MAX_NUM_MOTORS 开是为了与 _motor_reverse 保持一致
++    AP_Motors_CA_Thruster _thr[AP_MOTORS_MAX_NUM_MOTORS];
 +
-+    // 推进器方向参数 (单位向量, 自动归一化)
-+    AP_Float _thr_dir_x[AP_MOTORS_MAX_NUM_MOTORS];
-+    AP_Float _thr_dir_y[AP_MOTORS_MAX_NUM_MOTORS];
-+    AP_Float _thr_dir_z[AP_MOTORS_MAX_NUM_MOTORS];
++    // 重心偏移 (NED, 相对 IMU/机体原点, 米)
++    AP_Vector3f _ca_cg;
 +
-+    // 推力限制 (牛顿)
-+    AP_Float _thr_fmax[AP_MOTORS_MAX_NUM_MOTORS];
-+    AP_Float _thr_fmin[AP_MOTORS_MAX_NUM_MOTORS];
-+
-+    // 每推进器推力曲线指数 γ (按型号标定; 0=用全局 CA_THRUST_CURVE)
-+    AP_Float _thr_curve[AP_MOTORS_MAX_NUM_MOTORS];      // 正向 γ
-+    AP_Float _thr_rev_curve[AP_MOTORS_MAX_NUM_MOTORS];  // 反向 γ
-+
-+    // 重心偏移 (NED, 米)
-+    AP_Float _ca_cg_x;
-+    AP_Float _ca_cg_y;
-+    AP_Float _ca_cg_z;
-+
-+    // 活跃推进器数量
++    // 活跃推进器数量 (<= CA_MAX_THRUSTERS 且 <= CA_PARAM_THRUSTERS)
 +    AP_Int8  _ca_n_thrusters;
++
++    // 机型预设编号 (0=4水平+2垂直, 1=4水平+4垂直, 2=矢量8推)
++    // 只决定"出厂默认坐标/方向"和推进器数量默认值; 用户已保存的参数优先生效
++    AP_Int8  _ca_frame;
++
++    // 饱和时的分配策略: 0=等比缩放, 1=带界最小范数(默认), 2=方向最大(只对冗余布局有增益)
++    AP_Int8  _ca_method;
 +
 +    // 推力曲线指数 (γ): throttle = sign(u)·(|u|/F_max)^(1/γ)
 +    // 用于补偿"转速→推力"的非线性 (系柱工况 T ∝ n² → 默认 γ=2)
 +    // 正向/反向可分别标定 (正反转桨推力系数通常不同)
-+    AP_Float _ca_thrust_curve;    // 正向推力曲线指数 (默认 2.0)
-+    AP_Float _ca_reverse_curve;   // 反向推力曲线指数 (默认 2.0)
++    // 逐桨 MOT_THRn_CURVE/RCURVE 为 0 时回退到这两个全局值
++    AP_Float _ca_curve_f;    // 正向推力曲线指数 γ (默认 2.0)
++    AP_Float _ca_curve_r;    // 反向推力曲线指数 γ (默认 2.0)
  };
 diff --git a/libraries/AP_Motors/AP_Motors_ControlAlloc.cpp b/libraries/AP_Motors/AP_Motors_ControlAlloc.cpp
 new file mode 100644
-index 0000000..706c20a
+index 0000000..a059a72
 --- /dev/null
 +++ b/libraries/AP_Motors/AP_Motors_ControlAlloc.cpp
-@@ -0,0 +1,455 @@
+@@ -0,0 +1,969 @@
 +/// @file   AP_Motors_ControlAlloc.cpp
 +/// @brief  通用控制分配矩阵实现 (C++ 移植自 Python control_allocation.py)
 +///
@@ -674,6 +802,99 @@ index 0000000..706c20a
 +extern const AP_HAL::HAL& hal;
 +
 +// ============================================================================
++// AP_Motors_CA_Thruster 参数表
++//
++// 每个推进器一组, 由 AP_Motors6DOF 通过 AP_SUBGROUPINFO 挂在 MOT_THR1_ .. MOT_THR8_ 前缀下。
++// 用嵌套组的理由: AP_Param 单层 group 只有 64 个索引位 (_group_level_shift=6),
++// 参数名总长也被限制在 16 字符内。
++// ============================================================================
++
++const AP_Param::GroupInfo AP_Motors_CA_Thruster::var_info[] = {
++    // @Param: POS_X
++    // @DisplayName: Thruster position X
++    // @Description: X position of the thruster relative to the center of gravity, in NED body frame. Positive X is forward. Used to build the control allocation matrix.
++    // @Units: m
++    // @Range: -5 5
++    // @Increment: 0.01
++    // @User: Advanced
++
++    // @Param: POS_Y
++    // @DisplayName: Thruster position Y
++    // @Description: Y position of the thruster relative to the center of gravity, in NED body frame. Positive Y is to the right. Used to build the control allocation matrix.
++    // @Units: m
++    // @Range: -5 5
++    // @Increment: 0.01
++    // @User: Advanced
++
++    // @Param: POS_Z
++    // @DisplayName: Thruster position Z
++    // @Description: Z position of the thruster relative to the center of gravity, in NED body frame. Positive Z is down. Used to build the control allocation matrix.
++    // @Units: m
++    // @Range: -5 5
++    // @Increment: 0.01
++    // @User: Advanced
++    AP_GROUPINFO("POS", 0, AP_Motors_CA_Thruster, pos, 0.0f),
++
++    // @Param: DIR_X
++    // @DisplayName: Thruster thrust direction X
++    // @Description: X component of the thrust direction vector in NED body frame. Positive X is forward. The vector is normalized internally, so only the ratio between X, Y and Z matters.
++    // @Range: -1 1
++    // @Increment: 0.001
++    // @User: Advanced
++
++    // @Param: DIR_Y
++    // @DisplayName: Thruster thrust direction Y
++    // @Description: Y component of the thrust direction vector in NED body frame. Positive Y is to the right. The vector is normalized internally.
++    // @Range: -1 1
++    // @Increment: 0.001
++    // @User: Advanced
++
++    // @Param: DIR_Z
++    // @DisplayName: Thruster thrust direction Z
++    // @Description: Z component of the thrust direction vector in NED body frame. Positive Z is down. The vector is normalized internally.
++    // @Range: -1 1
++    // @Increment: 0.001
++    // @User: Advanced
++    AP_GROUPINFO("DIR", 1, AP_Motors_CA_Thruster, dir, 0.0f),
++
++    // @Param: FMAX
++    // @DisplayName: Thruster maximum forward thrust
++    // @Description: Maximum forward thrust this thruster can produce. Used both as the allocation saturation limit and as the full-scale value for the thrust curve. Set to 0 to disable the thruster.
++    // @Units: N
++    // @Range: 0 1000
++    // @Increment: 0.1
++    // @User: Advanced
++    AP_GROUPINFO("FMAX", 2, AP_Motors_CA_Thruster, fmax, 50.0f),
++
++    // @Param: FMIN
++    // @DisplayName: Thruster maximum reverse thrust
++    // @Description: Maximum reverse thrust this thruster can produce as a negative number. Used both as the allocation saturation limit and as the full-scale value for the reverse thrust curve. Set to 0 for a unidirectional thruster.
++    // @Units: N
++    // @Range: -1000 0
++    // @Increment: 0.1
++    // @User: Advanced
++    AP_GROUPINFO("FMIN", 3, AP_Motors_CA_Thruster, fmin, -50.0f),
++
++    // @Param: CURVE
++    // @DisplayName: Thruster forward thrust curve exponent
++    // @Description: Per-thruster forward thrust curve exponent gamma. Set to 0 to use the global MOT_CA_CURVE_F.
++    // @Range: 0 5
++    // @Increment: 0.1
++    // @User: Advanced
++    AP_GROUPINFO("CURVE", 4, AP_Motors_CA_Thruster, curve, 0.0f),
++
++    // @Param: RCURVE
++    // @DisplayName: Thruster reverse thrust curve exponent
++    // @Description: Per-thruster reverse thrust curve exponent gamma. Set to 0 to use the global MOT_CA_CURVE_R.
++    // @Range: 0 5
++    // @Increment: 0.1
++    // @User: Advanced
++    AP_GROUPINFO("RCURVE", 5, AP_Motors_CA_Thruster, rcurve, 0.0f),
++
++    AP_GROUPEND
++};
++
++// ============================================================================
 +// 构造/初始化
 +// ============================================================================
 +
@@ -684,27 +905,126 @@ index 0000000..706c20a
 +    memset(_B_pinv, 0, sizeof(_B_pinv));
 +    memset(_last_output, 0, sizeof(_last_output));
 +    memset(_last_tau, 0, sizeof(_last_tau));
++    memset(_axis_pos_limit, 0, sizeof(_axis_pos_limit));
++    memset(_axis_neg_limit, 0, sizeof(_axis_neg_limit));
 +}
 +
 +void ControlAllocationMatrix::init(const ThrusterConfig *thrusters,
 +                                    uint8_t n, const Vector3f &cg)
 +{
 +    if (n > CA_MAX_THRUSTERS) n = CA_MAX_THRUSTERS;
++    for (uint8_t i = 0; i < n; i++) {
++        _thrusters[i] = thrusters[i];
++    }
++    config_commit(n, cg);
++}
++
++// 配置已就位 (_thrusters[0,n) 填好) 之后, 做归一化 + 建 B 矩阵 + 求伪逆。
++void ControlAllocationMatrix::config_commit(uint8_t n, const Vector3f &cg)
++{
++    if (n > CA_MAX_THRUSTERS) n = CA_MAX_THRUSTERS;
 +    _n_thrusters = n;
 +    _cg = cg;
 +
-+    // 复制推进器配置并归一化方向向量
++    // 归一化方向向量 (就地改动, 不影响调用方)
 +    for (uint8_t i = 0; i < n; i++) {
-+        _thrusters[i] = thrusters[i];
-+        float len = _thrusters[i].direction.length();
++        const float len = _thrusters[i].direction.length();
 +        if (len > 0.0f) {
 +            _thrusters[i].direction /= len;
 +        }
 +    }
 +
++    // _B 由 build_B_matrix() 自己清零, 只看 [0,_n_thrusters) 列,
++    // 所以 _thrusters 尾部残留的旧配置不会被用到。
 +    build_B_matrix();
-+    compute_pinv();
-+    _initialized = true;
++
++    // 伪逆算不出来 (布局奇异) 时不置 _initialized, allocate() 将输出全 0
++    _initialized = compute_pinv();
++    if (_initialized) {
++        update_axis_limits();
++        compute_null_space();   // 供"方向最大"分配使用, 开机算一次
++    }
++}
++
++// 标定 6 个轴的"真正能请求到的单轴上限"。
++//
++// 旧做法是 Σ|B[k][i]|·F_max —— 那是"其它轴随便怎么变"的上界, 对耦合布局偏乐观:
++//   8 推 45° 外八字该式给出侧移 141 N, 但四个水平桨只要出侧移就同时出偏航,
++//   想保持"纯侧移"(偏航 = 0)实际最多 77 N。按 141 N 定标会让杆子上半段空转。
++//
++// 新做法: 上电时对每个轴、每个方向二分搜索, 找到"再大就会被缩放"的那个点,
++// 也就是不触发饱和时该轴能请求到的最大值。代价是一次性 6×2×24 次分配(毫秒级),
++// 运行期一点额外开销都没有。
++void ControlAllocationMatrix::update_axis_limits()
++{
++    for (uint8_t k = 0; k < CA_DOF; k++) {
++        // 旧的累加值一定是可行性的上界, 拿来当二分搜索的 hi
++        float upper = 0.0f;
++        for (uint8_t i = 0; i < _n_thrusters; i++) {
++            const float b = _B[k][i];
++            const float fmax = _thrusters[i].max_force;
++            const float fmin = _thrusters[i].min_force;
++            upper += b * ((b >= 0.0f) ? fmax : fmin);
++        }
++        upper = fabsf(upper);
++        if (upper <= 0.0f) {
++            _axis_pos_limit[k] = 0.0f;
++            _axis_neg_limit[k] = 0.0f;
++            continue;
++        }
++        _axis_pos_limit[k] = calibrate_axis_limit(k, +1.0f, upper);
++        _axis_neg_limit[k] = -calibrate_axis_limit(k, -1.0f, upper);
++    }
++}
++
++// 二分找"该轴该方向上, 不触发缩放的最大请求值"(>0)
++float ControlAllocationMatrix::calibrate_axis_limit(uint8_t axis, float sign,
++                                                    float upper)
++{
++    float lo = 0.0f;
++    float hi = upper;
++    float u[CA_MAX_THRUSTERS];
++
++    for (uint8_t it = 0; it < 24; it++) {
++        const float mid = 0.5f * (lo + hi);
++        float tau[CA_DOF] = {0.0f};
++        tau[axis] = sign * mid;
++        allocate(tau, u, 0);          // method=0: 等比缩放, 方向不变
++
++        // 缩放会按同一比例缩小全体, 所以"实际得到的该轴分量 / 请求值"就是缩放系数
++        float realized = 0.0f;
++        for (uint8_t i = 0; i < _n_thrusters; i++) {
++            realized += _B[axis][i] * u[i];
++        }
++        const bool feasible = fabsf(realized) >= mid * (1.0f - 1.0e-3f);
++        if (feasible) {
++            lo = mid;
++        } else {
++            hi = mid;
++        }
++    }
++    return lo;
++}
++
++// 归一化输入 (-1..1) → 该轴物理量。轴能力由 B 与各桨推力上下限自动算出,
++// 取代原先硬编码的 200 N / 50 N·m 魔数
++float ControlAllocationMatrix::normalised_to_tau(uint8_t axis, float in) const
++{
++    if (axis >= CA_DOF) {
++        return 0.0f;
++    }
++    if (in >= 0.0f) {
++        return in * _axis_pos_limit[axis];
++    }
++    return -in * _axis_neg_limit[axis];
++}
++
++float ControlAllocationMatrix::get_axis_limit(uint8_t axis) const
++{
++    if (axis >= CA_DOF) {
++        return 0.0f;
++    }
++    return _axis_pos_limit[axis];
 +}
 +
 +// ============================================================================
@@ -868,10 +1188,13 @@ index 0000000..706c20a
 +// 伪逆计算
 +// ============================================================================
 +
-+float ControlAllocationMatrix::compute_pinv()
++// 返回 true 表示伪逆有效; false 表示布局奇异 (B·B^T 不可逆), 调用方必须停用分配
++bool ControlAllocationMatrix::compute_pinv()
 +{
 +    memset(_B_pinv, 0, sizeof(_B_pinv));
-+    if (_n_thrusters == 0) return 0.0f;
++    if (_n_thrusters == 0) {
++        return false;
++    }
 +
 +    // B^T (Nx6)
 +    float BT[CA_MAX_THRUSTERS][CA_DOF];
@@ -881,9 +1204,13 @@ index 0000000..706c20a
 +    float S[CA_DOF][CA_DOF];
 +    mat_mul_6xN_Nx6(_B, BT, S, _n_thrusters);
 +
-+    // S_inv
++    // S_inv: 奇异时 mat_inv_6x6_cholesky 会返回单位阵, 此时 B_pinv 会退化成
++    // B^T (一个完全错误的映射), 必须显式失败而不是静默使用
 +    float S_inv[CA_DOF][CA_DOF];
-+    mat_inv_6x6_cholesky(S, S_inv);
++    if (mat_inv_6x6_cholesky(S, S_inv) != 0) {
++        hal.console->printf("ControlAlloc: singular layout, allocation disabled\n");
++        return false;
++    }
 +
 +    // B_pinv = B^T * S_inv (Nx6)
 +    for (int i = 0; i < _n_thrusters; i++) {
@@ -896,8 +1223,80 @@ index 0000000..706c20a
 +        }
 +    }
 +
-+    // 返回 Cholesky 对角线最小值 (对诊断有用)
-+    return 1.0f;  // placeholder
++    return true;
++}
++
++// ============================================================================
++// 零空间基 (开机算一次, 供"方向最大"分配使用)
++// ============================================================================
++
++// n_j = e_j − B⁺(B e_j) 都落在 null(B) 里; 再做 Gram-Schmidt, 取前 d = N − rank 个。
++// 零空间分量不改变 B·u, 正好拿来在"不越限"的前提下改变各桨的分配形状。
++void ControlAllocationMatrix::compute_null_space()
++{
++    _null_dim = 0;
++    _rank = 0;
++    if (!_initialized) {
++        return;
++    }
++
++    // 秩: 对 S = B·Bᵀ 做 Cholesky, 数有效枢轴
++    float BT[CA_MAX_THRUSTERS][CA_DOF];
++    mat_transpose_6xN(_B, BT, _n_thrusters);
++    float S[CA_DOF][CA_DOF];
++    mat_mul_6xN_Nx6(_B, BT, S, _n_thrusters);
++
++    float L[CA_DOF][CA_DOF];
++    memset(L, 0, sizeof(L));
++    for (int j = 0; j < CA_DOF; j++) {
++        float d = S[j][j];
++        for (int k = 0; k < j; k++) d -= L[j][k] * L[j][k];
++        if (d > 1e-7f) {
++            L[j][j] = sqrtf(d);
++            _rank++;
++            for (int i = j + 1; i < CA_DOF; i++) {
++                float off = S[i][j];
++                for (int k = 0; k < j; k++) off -= L[i][k] * L[j][k];
++                L[i][j] = off / L[j][j];
++            }
++        }
++    }
++
++    const uint8_t n = _n_thrusters;
++    if (_rank >= n) {
++        return;     // 无冗余 (N ≤ rank), 没有零空间可用
++    }
++    const uint8_t want = n - _rank;
++
++    for (uint8_t j = 0; j < n && _null_dim < want; j++) {
++        float v[CA_MAX_THRUSTERS];
++        for (uint8_t i = 0; i < n; i++) {
++            v[i] = (i == j) ? 1.0f : 0.0f;
++        }
++        // v -= B⁺ · (B 的第 j 列)
++        for (uint8_t i = 0; i < n; i++) {
++            float coeff = 0.0f;
++            for (uint8_t r = 0; r < CA_DOF; r++) {
++                coeff += _B_pinv[i][r] * _B[r][j];
++            }
++            v[i] -= coeff;
++        }
++        // 对已有基向量正交化
++        for (uint8_t b = 0; b < _null_dim; b++) {
++            float dot = 0.0f;
++            for (uint8_t i = 0; i < n; i++) dot += v[i] * _null_basis[i][b];
++            for (uint8_t i = 0; i < n; i++) v[i] -= dot * _null_basis[i][b];
++        }
++        float nrm2 = 0.0f;
++        for (uint8_t i = 0; i < n; i++) nrm2 += v[i] * v[i];
++        const float nrm = sqrtf(nrm2);
++        if (nrm > 1e-4f) {
++            for (uint8_t i = 0; i < n; i++) {
++                _null_basis[i][_null_dim] = v[i] / nrm;
++            }
++            _null_dim++;
++        }
++    }
 +}
 +
 +// ============================================================================
@@ -946,8 +1345,20 @@ index 0000000..706c20a
 +void ControlAllocationMatrix::allocate_rpi(const float tau[CA_DOF],
 +                                            float u_out[], uint8_t max_iter)
 +{
-+    // 初始分配
++    // 初始分配 = 无约束最小范数解；若它本来就在界内，这就是最优解，直接返回
 +    mat_mul_Nx6_6x1(_B_pinv, tau, u_out, _n_thrusters);
++
++    bool in_bounds = true;
++    for (uint8_t i = 0; i < _n_thrusters; i++) {
++        if (u_out[i] > _thrusters[i].max_force + 1e-6f ||
++            u_out[i] < _thrusters[i].min_force - 1e-6f) {
++            in_bounds = false;
++            break;
++        }
++    }
++    if (in_bounds) {
++        return;
++    }
 +
 +    bool saturated[CA_MAX_THRUSTERS];
 +    memset(saturated, 0, sizeof(saturated));
@@ -993,7 +1404,10 @@ index 0000000..706c20a
 +        }
 +
 +        // 缩减的 B 矩阵 (仅未饱和列)
-+        float B_red[CA_DOF][CA_MAX_THRUSTERS];
++        // 下面三块缩减矩阵 + 写回暂存都指向类里的常驻区 (_rpi_*), 不占栈 ——
++        // 摊在栈上会让本函数的临时工作区超过 ArduPilot 的
++        // -Wframe-larger-than=1300 上限。用法与局部数组完全一致。
++        auto &B_red = _rpi_B_red;
 +        memset(B_red, 0, sizeof(B_red));
 +        for (uint8_t k = 0; k < n_free; k++) {
 +            uint8_t idx = free_idx[k];
@@ -1001,7 +1415,7 @@ index 0000000..706c20a
 +        }
 +
 +        // 缩减的 B^T
-+        float B_red_T[CA_MAX_THRUSTERS][CA_DOF];
++        auto &B_red_T = _rpi_B_red_T;
 +        mat_transpose_6xN(B_red, B_red_T, n_free);
 +
 +        // 缩减的 S = B_red * B_red^T
@@ -1010,9 +1424,15 @@ index 0000000..706c20a
 +
 +        // 缩减的伪逆
 +        float S_red_inv[CA_DOF][CA_DOF];
-+        mat_inv_6x6_cholesky(S_red, S_red_inv);
++        if (mat_inv_6x6_cholesky(S_red, S_red_inv) != 0) {
++            // n_free < 6 时 S_red 必然秩亏；万一连正则化也失败，A_inv 会被填成
++            // 单位阵，此时 B_red·pinv 退化成 B_red^T（量纲/映射全错）。
++            // 与其静默输出错值，不如退回“等比缩放”，保证有界且方向不变。
++            allocate_pinv(tau, u_out);
++            return;
++        }
 +
-+        float B_red_pinv[CA_MAX_THRUSTERS][CA_DOF];
++        auto &B_red_pinv = _rpi_B_red_pinv;
 +        memset(B_red_pinv, 0, sizeof(B_red_pinv));
 +        for (int i = 0; i < n_free; i++) {
 +            for (int j = 0; j < CA_DOF; j++) {
@@ -1024,19 +1444,228 @@ index 0000000..706c20a
 +            }
 +        }
 +
-+        // 对未饱和推进器重新分配
-+        mat_mul_Nx6_6x1(B_red_pinv, tau_rem, u_out, n_free);
-+
-+        // 写回 (注意索引映射)
-+        float u_free_vals[CA_MAX_THRUSTERS];
-+        memcpy(u_free_vals, u_out, sizeof(float) * n_free);
++        // 对未饱和推进器重新分配。
++        // 必须写进暂存区 u_free_vals，不能直接写 u_out：mat_mul_Nx6_6x1 会把结果
++        // 写到 u_out[0..n_free-1]，而这些下标往往正是“已饱和”的推进器（前几个
++        // 通常是水平桨，最先饱和），它们的限幅值会被冲掉且后面不会恢复 ——
++        // 结果就是满杆时整机不出力。
++        auto &u_free_vals = _rpi_u_free_vals;
++        mat_mul_Nx6_6x1(B_red_pinv, tau_rem, u_free_vals, n_free);
 +        for (uint8_t k = 0; k < n_free; k++) {
 +            u_out[free_idx[k]] = u_free_vals[k];
 +        }
 +    }
 +
-+    // 最终裁剪
++    // 校验：剩余桨能否精确复现 tau。
++    // 能 → 这个解同时保住了方向和幅值（这就是"有余量的桨用上"）；
++    // 不能 → tau 本身超出布局能力，退回等比缩放，保证方向严格不变。
++    float realized[CA_DOF];
++    memset(realized, 0, sizeof(realized));
++    for (uint8_t i = 0; i < _n_thrusters; i++) {
++        for (uint8_t j = 0; j < CA_DOF; j++) realized[j] += _B[j][i] * u_out[i];
++    }
++    float err2 = 0.0f;
++    float tau2 = 1e-6f;
++    for (uint8_t j = 0; j < CA_DOF; j++) {
++        const float d = realized[j] - tau[j];
++        err2 += d * d;
++        tau2 += tau[j] * tau[j];
++    }
++    if (err2 > 1e-6f * tau2) {
++        allocate_pinv(tau, u_out);
++        return;
++    }
++
++    // 最终裁剪（理论上已全部在界内，这里兜底）
 +    handle_saturation(u_out, _n_thrusters);
++}
++
++// ============================================================================
++// 方向最大分配：max k  s.t.  B·u = k·tau, lo <= u <= hi
++// ============================================================================
++//
++// 解参数化为 u = k·u0 + N·z（u0 是 tau 的最小范数解，N 是零空间基），
++// 问题变成小规模线性规划：变量 x = [k, z]，约束 lo_i <= k·u0_i + (N z)_i <= hi_i。
++// n <= 8、秩 >= 5 时变量数 <= 3，直接枚举顶点（C(2n, 1+d) 次 3×3 求解）。
++//
++// 与等比缩放的区别：等比缩放固定各桨比例，会被最先到顶的桨拖住；这里允许比例变化，
++// 把载荷从到顶的桨挪到有余量的桨上。实测矢量 8 推的混合指令可多出约 16% 幅值。
++
++// m×m 小方阵求解（高斯消元，m <= 3），失败返回 false
++static bool solve_small(float A[3][3], const float b[3], float x[3], int m)
++{
++    float M[3][4];
++    for (int i = 0; i < m; i++) {
++        for (int j = 0; j < m; j++) M[i][j] = A[i][j];
++        M[i][m] = b[i];
++    }
++    for (int col = 0; col < m; col++) {
++        int piv = col;
++        for (int r = col + 1; r < m; r++) {
++            if (fabsf(M[r][col]) > fabsf(M[piv][col])) piv = r;
++        }
++        if (fabsf(M[piv][col]) < 1e-9f) {
++            return false;
++        }
++        if (piv != col) {
++            for (int j = col; j <= m; j++) {
++                const float t = M[col][j];
++                M[col][j] = M[piv][j];
++                M[piv][j] = t;
++            }
++        }
++        for (int r = 0; r < m; r++) {
++            if (r == col) continue;
++            const float f = M[r][col] / M[col][col];
++            for (int j = col; j <= m; j++) M[r][j] -= f * M[col][j];
++        }
++    }
++    for (int i = 0; i < m; i++) {
++        x[i] = M[i][m] / M[i][i];
++    }
++    return true;
++}
++
++void ControlAllocationMatrix::allocate_max(const float tau[CA_DOF], float u_out[])
++{
++    const uint8_t n = _n_thrusters;
++    if (n == 0) {
++        return;
++    }
++    // 无冗余（或零空间没算出来）→ 只能等比缩放
++    if (_null_dim == 0 || _null_dim > 2) {
++        allocate_pinv(tau, u_out);
++        return;
++    }
++
++    // u0 = 最小范数解；同时校验 tau 是否在该布局的可达空间内
++    mat_mul_Nx6_6x1(_B_pinv, tau, u_out, n);
++    float err2 = 0.0f;
++    float tau2 = 1e-6f;
++    for (uint8_t j = 0; j < CA_DOF; j++) {
++        float r = 0.0f;
++        for (uint8_t i = 0; i < n; i++) r += _B[j][i] * u_out[i];
++        const float d = r - tau[j];
++        err2 += d * d;
++        tau2 += tau[j] * tau[j];
++    }
++    if (err2 > 1e-6f * tau2) {
++        allocate_pinv(tau, u_out);
++        return;
++    }
++
++    const uint8_t d = _null_dim;
++    const uint8_t m = 1 + d;
++    const uint8_t ncon = 2 * n;
++
++    // 约束 G·x <= h
++    float G[2 * CA_MAX_THRUSTERS][3];
++    float h[2 * CA_MAX_THRUSTERS];
++    for (uint8_t i = 0; i < n; i++) {
++        G[2 * i][0] = u_out[i];
++        G[2 * i + 1][0] = -u_out[i];
++        for (uint8_t j = 0; j < d; j++) {
++            G[2 * i][1 + j] = _null_basis[i][j];
++            G[2 * i + 1][1 + j] = -_null_basis[i][j];
++        }
++        h[2 * i] = _thrusters[i].max_force;
++        h[2 * i + 1] = -_thrusters[i].min_force;
++    }
++
++    float best_k = 0.0f;
++    float best_x[3] = {0.0f, 0.0f, 0.0f};
++    float best_z2 = 1e30f;      // ‖z‖²: 同样 k 时取零空间分量最小的解（少对抗、少浪费）
++
++    for (uint8_t a = 0; a < ncon; a++) {
++        for (uint8_t b = a + 1; b < ncon; b++) {
++            if (m == 2) {
++                float A[3][3] = {{G[a][0], G[a][1], 0}, {G[b][0], G[b][1], 0}, {0, 0, 0}};
++                float bb[3] = {h[a], h[b], 0};
++                float x[3];
++                if (!solve_small(A, bb, x, 2) || x[0] <= 1e-6f) continue;
++                bool ok = true;
++                for (uint8_t c = 0; c < ncon; c++) {
++                    if (G[c][0] * x[0] + G[c][1] * x[1] > h[c] + 1e-5f) { ok = false; break; }
++                }
++                if (!ok) continue;
++                const float z2 = x[1] * x[1];
++                if (x[0] > best_k + 1e-4f || (fabsf(x[0] - best_k) <= 1e-4f && z2 < best_z2)) {
++                    best_k = x[0];
++                    best_z2 = z2;
++                    best_x[0] = x[0];
++                    best_x[1] = x[1];
++                }
++            } else {
++                for (uint8_t c = b + 1; c < ncon; c++) {
++                    float A[3][3] = {{G[a][0], G[a][1], G[a][2]},
++                                     {G[b][0], G[b][1], G[b][2]},
++                                     {G[c][0], G[c][1], G[c][2]}};
++                    float bb[3] = {h[a], h[b], h[c]};
++                    float x[3];
++                    if (!solve_small(A, bb, x, 3) || x[0] <= 1e-6f) continue;
++                    bool ok = true;
++                    for (uint8_t q = 0; q < ncon; q++) {
++                        const float v = G[q][0] * x[0] + G[q][1] * x[1] + G[q][2] * x[2];
++                        if (v > h[q] + 1e-5f) { ok = false; break; }
++                    }
++                    if (!ok) continue;
++                    const float z2 = x[1] * x[1] + x[2] * x[2];
++                    if (x[0] > best_k + 1e-4f || (fabsf(x[0] - best_k) <= 1e-4f && z2 < best_z2)) {
++                        best_k = x[0];
++                        best_z2 = z2;
++                        best_x[0] = x[0];
++                        best_x[1] = x[1];
++                        best_x[2] = x[2];
++                    }
++                }
++            }
++        }
++    }
++
++    if (best_k <= 0.0f) {
++        allocate_pinv(tau, u_out);   // 枚举失败：保守退回等比缩放
++        return;
++    }
++    // 请求本身可达：优先返回"精确复现 + 最省力"的带界最小范数解
++    if (best_k >= 1.0f - 1e-6f) {
++        allocate_rpi(tau, u_out);
++        return;
++    }
++
++    // 在 k_max 处再取一次最小范数解：幅值拿满的同时把对抗压到最低。
++    // 顶点枚举只给"顶点"解，纯轴向指令的最优解往往在可行域内部（z=0），
++    // 不补这一步会白白塞入零空间分量（实测最多 82%）。
++    float tau_k[CA_DOF];
++    for (uint8_t j = 0; j < CA_DOF; j++) {
++        tau_k[j] = best_k * tau[j];
++    }
++    float u_tmp[CA_MAX_THRUSTERS];
++    allocate_rpi(tau_k, u_tmp);      // 复现不了会自己退回 allocate_pinv(k·tau)
++
++    float real[CA_DOF];
++    memset(real, 0, sizeof(real));
++    for (uint8_t i = 0; i < n; i++) {
++        for (uint8_t j = 0; j < CA_DOF; j++) real[j] += _B[j][i] * u_tmp[i];
++    }
++    float err2_k = 0.0f;
++    float t2_k = 1e-6f;
++    for (uint8_t j = 0; j < CA_DOF; j++) {
++        const float dk = real[j] - tau_k[j];
++        err2_k += dk * dk;
++        t2_k += tau_k[j] * tau_k[j];
++    }
++    if (err2_k <= 1e-6f * t2_k) {
++        memcpy(u_out, u_tmp, sizeof(float) * n);
++        return;
++    }
++
++    // u = k·u0 + N·z（顶点解兜底）
++    for (uint8_t i = 0; i < n; i++) {
++        float v = best_k * u_out[i];
++        for (uint8_t j = 0; j < d; j++) v += _null_basis[i][j] * best_x[1 + j];
++        v = constrain_float(v, _thrusters[i].min_force, _thrusters[i].max_force);
++        u_out[i] = v;
++    }
 +}
 +
 +// ============================================================================
@@ -1046,13 +1675,26 @@ index 0000000..706c20a
 +void ControlAllocationMatrix::allocate(const float tau[CA_DOF],
 +                                        float u_out[], uint8_t method)
 +{
-+    if (!_initialized) return;
++    if (!_initialized) {
++        // 未初始化或布局奇异: 必须写满输出缓冲区再返回,
++        // 否则调用方拿到的是未初始化栈内存 → 随机推进器输出
++        if (_n_thrusters > 0) {
++            memset(u_out, 0, sizeof(float) * _n_thrusters);
++        }
++        memset(_last_output, 0, sizeof(_last_output));
++        return;
++    }
 +    memcpy(_last_tau, tau, sizeof(float) * CA_DOF);
 +    _last_method = method;
 +
-+    if (method == 1) {
++    if (method == 2) {
++        // 2 = 方向最大: 保持方向, 把幅值榨到硬件极限(有余量的桨用上)
++        allocate_max(tau, u_out);
++    } else if (method == 1) {
++        // 1 = 带界最小范数: 能精确复现 tau 就用, 不能就退回等比缩放
 +        allocate_rpi(tau, u_out);
 +    } else {
++        // 0 = 纯等比缩放: 方向绝对不变, 饱和时幅值最保守
 +        allocate_pinv(tau, u_out);
 +    }
 +    memcpy(_last_output, u_out, sizeof(float) * _n_thrusters);
@@ -1063,7 +1705,7 @@ index 0000000..706c20a
 +                                            float u_out[])
 +{
 +    float tau[CA_DOF] = {surge, sway, heave, roll, pitch, yaw};
-+    allocate(tau, u_out, 1);  // 默认 RPI
++    allocate(tau, u_out, 0);  // 默认等比缩放(方向优先); 1 = RPI, 饱和时可能偏方向
 +}
 +
 +void ControlAllocationMatrix::diagnose(ControlAllocDiagnosis &result)
@@ -1118,10 +1760,10 @@ index 0000000..706c20a
 +}
 diff --git a/libraries/AP_Motors/AP_Motors_ControlAlloc.h b/libraries/AP_Motors/AP_Motors_ControlAlloc.h
 new file mode 100644
-index 0000000..76c159b
+index 0000000..75afb3c
 --- /dev/null
 +++ b/libraries/AP_Motors/AP_Motors_ControlAlloc.h
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,182 @@
 +/// @file   AP_Motors_ControlAlloc.h
 +/// @brief  通用控制分配矩阵 (替代硬编码推进器映射)
 +///         General Control Allocation Matrix (replaces hardcoded thruster mapping)
@@ -1138,10 +1780,16 @@ index 0000000..76c159b
 +
 +#include <AP_Common/AP_Common.h>
 +#include <AP_Math/AP_Math.h>
++#include <AP_Param/AP_Param.h>
 +
-+#define CA_MAX_THRUSTERS    16      // 最大推进器数量
++#define CA_MAX_THRUSTERS    16      // 最大推进器数量 (算法上限)
 +#define CA_DOF              6       // 自由度 (固定为6)
 +#define CA_REG_LAMBDA       1e-6f   // Tikhonov 正则化参数
++
++// 参数表中实际暴露的推进器子组数量 (MOT_THR1_ .. MOT_THR8_)。
++// 受 AP_Param 单层 64 索引位与 16 字符名长限制, 目前开 8 组; 扩大时只需在
++// var_info 里补 AP_SUBGROUPINFO 并同步此常量。
++#define CA_PARAM_THRUSTERS  8
 +
 +// ---- 推进器配置 (对应 Python ThrusterConfig) ----
 +struct ThrusterConfig {
@@ -1154,6 +1802,23 @@ index 0000000..76c159b
 +    char    group[16];
 +    float   thrust_curve;   // 正向推力曲线指数 γ (默认2.0=√补偿)
 +    float   reverse_curve;  // 反向推力曲线指数 γ (默认2.0)
++};
++
++// ---- 单个推进器的参数组 (供 AP_SUBGROUPINFO 使用) ----
++// 每个推进器在 QGC 中呈现为一组 MOT_THRn_* 参数。
++// 之所以做成嵌套组而不是平铺在 AP_Motors6DOF::var_info 里: AP_Param 单层
++// group 只有 64 个索引位 (_group_level_shift=6), 而参数名总长被限制在 16
++// 字符内 —— 嵌套组同时在两个维度上给出余量。参见 AP_BattMonitor / SRV_Channels。
++class AP_Motors_CA_Thruster {
++public:
++    static const struct AP_Param::GroupInfo var_info[];
++
++    AP_Vector3f pos;    // 安装位置 (NED, 相对重心, m)
++    AP_Vector3f dir;    // 推力方向 (单位向量, 内部自动归一化)
++    AP_Float    fmax;   // 正向最大推力 (N)
++    AP_Float    fmin;   // 反向最大推力 (N, 负值)
++    AP_Float    curve;  // 正向推力曲线指数 γ (0 = 用全局 MOT_CA_CURVE_F)
++    AP_Float    rcurve; // 反向推力曲线指数 γ (0 = 用全局 MOT_CA_CURVE_R)
 +};
 +
 +// ---- 诊断信息 (对应 Python ca_diagnosis_t) ----
@@ -1177,6 +1842,15 @@ index 0000000..76c159b
 +    // 初始化: 传入推进器配置数组和重心位置
 +    void init(const ThrusterConfig *thrusters, uint8_t n, const Vector3f &cg);
 +
++    // 分两步配置: 调用方直接往内部缓冲里填, 省掉一份栈上的临时数组。
++    // 为什么需要: ArduPilot 用 -Wframe-larger-than=1300 卡栈帧, 8 份
++    // ThrusterConfig 共 736 B, 摆在 setup_motors 的栈上会让该函数超限,
++    // 编译期就 -Werror 失败 (不是运行期问题)。
++    // 用法: cfg = config_buffer(); 填满 [0,n) 共 n 项的**全部字段**; config_commit(n, cg);
++    // 注意: 不再预先清零, 所以每项都必须逐字段写全, 不能只写关心的几个。
++    ThrusterConfig *config_buffer() { return _thrusters; }
++    void config_commit(uint8_t n, const Vector3f &cg);
++
 +    // 核心: 将 tau 分配到各推进器
 +    // method: 0 = 伪逆+等比缩放, 1 = 再分配伪逆(RPI)
 +    void allocate(const float tau[CA_DOF], float u_out[], uint8_t method = 0);
@@ -1199,6 +1873,16 @@ index 0000000..76c159b
 +    const float* get_last_output() const { return _last_output; }
 +    uint8_t get_num_thrusters() const { return _n_thrusters; }
 +
++    // 初始化是否成功 (B 矩阵可逆且伪造成功算出)。false 时 allocate() 输出全 0
++    bool is_ready() const { return _initialized; }
++
++    // 把归一化控制输入 (-1..1) 换算成该轴的物理量 (力 N / 力矩 N·m)
++    // 轴能力由 B 矩阵与各桨 FMAX/FMIN 自动算出, 无需人工整定
++    float normalised_to_tau(uint8_t axis, float in) const;
++
++    // 该轴正向可用能力 (>= 0), 供日志/诊断
++    float get_axis_limit(uint8_t axis) const;
++
 +private:
 +    uint8_t _n_thrusters;
 +    Vector3f _cg;
@@ -1213,13 +1897,39 @@ index 0000000..76c159b
 +    float _last_tau[CA_DOF];
 +    uint8_t _last_method;
 +
++    // 各轴可用能力: 正/负方向分别累加, 正向上限 >= 0, 负向上限 <= 0
++    float _axis_pos_limit[CA_DOF];
++    float _axis_neg_limit[CA_DOF];
++
++    // 零空间基 (开机算一次): 前 _null_dim 列有效, 每列长度 N。
++    // 用于"方向最大"分配 —— 零空间的分量不改变 B·u, 正好拿来在不到限的前提下换分配形状。
++    float _null_basis[CA_MAX_THRUSTERS][CA_MAX_THRUSTERS];
++    uint8_t _null_dim;
++    uint8_t _rank;
++
++    // RPI 再分配迭代用的暂存区。放成员里而不是栈上, 因为 ArduPilot 用
++    // -Wframe-larger-than=1300 卡单个函数的临时工作区大小, 这四块摊在
++    // allocate_rpi 的栈上会让它超限 (实测 1600 B > 1300, 编译期 -Werror 失败)。
++    // 代价: 常驻多占 608 B (.bss, 板子 1 MB RAM 无压力)。
++    // 注意: 暂存区是共享的, 所以 allocate_rpi 不可重入 —— 它只在电机输出这
++    // 一条单线程路径上被调用, 不存在并发; 将来若要并发调用需先改成传参。
++    float _rpi_B_red[CA_DOF][CA_MAX_THRUSTERS];
++    float _rpi_B_red_T[CA_MAX_THRUSTERS][CA_DOF];
++    float _rpi_B_red_pinv[CA_MAX_THRUSTERS][CA_DOF];
++    float _rpi_u_free_vals[CA_MAX_THRUSTERS];
++
 +    bool _initialized;
 +
 +    // ---- 内部方法 ----
 +    void build_B_matrix();
-+    float compute_pinv();
++    bool compute_pinv();
++    void update_axis_limits();
++    float calibrate_axis_limit(uint8_t axis, float sign, float upper);
++    void compute_null_space();
++
 +    void allocate_pinv(const float tau[CA_DOF], float u_out[]);
 +    void allocate_rpi(const float tau[CA_DOF], float u_out[], uint8_t max_iter = 20);
++    void allocate_max(const float tau[CA_DOF], float u_out[]);
 +
 +    // ---- 矩阵运算 ----
 +    static void mat_mul_6xN_Nx6(const float A[CA_DOF][CA_MAX_THRUSTERS],

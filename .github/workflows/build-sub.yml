@@ -1,6 +1,7 @@
-# Build ArduSub (Subcontrol patch) for mRoControlZeroClassic  via GitHub Actions
-# 云编译: 拉取与本地快照同源的上游 ArduPilot@cad79ca → 打 subcontrol.patch → ./waf sub
-name: Build ArduSub (Subcontrol)
+# Build ArduSub (Subcontrol patch) for LXB743ZI (STM32H743ZIT6) via GitHub Actions
+# 云编译: 拉取上游 ArduPilot@cad79ca → 打 subcontrol.patch → 装入 LXB743ZI hwdef
+#          → 编 bootloader → ./waf sub → 上传 .apj + bootloader
+name: Build ArduSub (Subcontrol LXB743ZI)
 
 on:
   workflow_dispatch:                # 可在 Actions 页手动重跑
@@ -9,12 +10,11 @@ on:
 jobs:
   build-sub:
     runs-on: ubuntu-22.04
-    # 官方 ChibiOS 编译容器(自带 ARM 交叉工具链 /opt/gcc-arm-none-eabi-*)
     container: ardupilot/ardupilot-dev-chibios:v0.2.0
     timeout-minutes: 120
     steps:
-      # 1) 检出本仓库 —— 只有 workflow + 补丁, 很小
-      - name: Checkout repo (workflow + patch)
+      # 1) 检出本仓库 —— workflow + 补丁 + hwdef
+      - name: Checkout repo (workflow + patch + hwdef)
         uses: actions/checkout@v4
 
       # 2) 拉取上游源码并固定到快照版本 cad79ca (完整 SHA, 含子模块)
@@ -25,10 +25,8 @@ jobs:
           git init -q ardupilot
           cd ardupilot
           git remote add origin https://github.com/ArduPilot/ardupilot.git
-          # 单提交浅拉, 避免整仓历史
           git fetch --depth 1 origin cad79ca723021f326b48d916f89b4a932c5d8cf0
           git checkout -q -b subcontrol-build FETCH_HEAD
-          # 子模块(ChibiOS/mavlink/...): 先浅拉, 失败则全量补齐
           git submodule update --init --recursive --depth 1 \
             || git submodule update --init --recursive
 
@@ -38,30 +36,63 @@ jobs:
           set -ex
           cd ardupilot
           git apply --verbose "${GITHUB_WORKSPACE}/subcontrol.patch"
-          echo "--- 确认改动落位 ---"
           ls libraries/AP_Motors/AP_Motors_ControlAlloc.*
-          grep -c "CA_THRUST_CURVE" libraries/AP_Motors/AP_Motors6DOF.cpp || true
+          N_THR=$(grep -Fc 'AP_SUBGROUPINFO(_thr[' libraries/AP_Motors/AP_Motors6DOF.cpp)
+          echo "嵌套推进器子组数: ${N_THR} (期望 8)"
+          [ "${N_THR}" -eq 8 ] || { echo "!! 期望 8 个, 实际 ${N_THR}"; exit 1; }
+          for p in CA_NTHRUST CA_CG CA_CURVE_F CA_CURVE_R; do
+            grep -q "\"${p}\"" libraries/AP_Motors/AP_Motors6DOF.cpp \
+              || { echo "!! 找不到参数 ${p}"; exit 1; }
+          done
 
-      # 4) 编译 ArduSub 固件 (mRoControlZeroClassic = STM32H743ZIT6, 与自研板同芯片)
-      - name: Build ./waf sub
+      # 4) 装入 LXB743ZI 板级定义 + 注册板 ID
+      - name: Install LXB743ZI hwdef
         run: |
           set -ex
-          # 容器内 ARM 工具链发现(官方路径 /opt/gcc-arm-none-eabi-10/bin)
+          cd ardupilot
+          mkdir -p libraries/AP_HAL_ChibiOS/hwdef/LXB743ZI
+          cp "${GITHUB_WORKSPACE}/hwdef/LXB743ZI/hwdef.dat" \
+             "${GITHUB_WORKSPACE}/hwdef/LXB743ZI/hwdef-bl.dat" \
+             libraries/AP_HAL_ChibiOS/hwdef/LXB743ZI/
+          grep -q 'AP_HW_LXB743ZI' Tools/AP_Bootloader/board_types.txt || \
+            sed -i 's|^# do not allocate board IDs above 10,000.*|AP_HW_LXB743ZI                      7132\n\n&|' \
+              Tools/AP_Bootloader/board_types.txt
+          grep 'AP_HW_LXB743ZI' Tools/AP_Bootloader/board_types.txt
+          ls -l libraries/AP_HAL_ChibiOS/hwdef/LXB743ZI/
+
+      # 5) 编 bootloader (ArduSub 配置阶段要求它存在)
+      - name: Build bootloader
+        run: |
+          set -ex
           export PATH="/usr/lib/ccache:${PATH}"
           GCCDIR="$(ls -d /opt/gcc-arm-none-eabi-*/bin 2>/dev/null | head -1)"
           [ -n "${GCCDIR}" ] && export PATH="${GCCDIR}:${PATH}"
-          command -v arm-none-eabi-gcc || { echo "ARM toolchain missing!"; ls -R /opt 2>/dev/null | head -40; exit 1; }
+          cd ardupilot
+          python3 Tools/scripts/build_bootloaders.py LXB743ZI || true
+          ls -l Tools/bootloaders/ | grep -i lxb || true
+
+      # 6) 编译 ArduSub 固件
+      - name: Build ./waf sub
+        run: |
+          set -ex
+          export PATH="/usr/lib/ccache:${PATH}"
+          GCCDIR="$(ls -d /opt/gcc-arm-none-eabi-*/bin 2>/dev/null | head -1)"
+          [ -n "${GCCDIR}" ] && export PATH="${GCCDIR}:${PATH}"
+          command -v arm-none-eabi-gcc || { echo "ARM toolchain missing!"; exit 1; }
           arm-none-eabi-gcc --version | head -1
           cd ardupilot
-          python3 --version
-          ./waf configure --board mRoControlZeroClassic
+          ./waf configure --board LXB743ZI
           ./waf sub
-          ls -la build/mRoControlZeroClassic/bin/
+          ls -la build/LXB743ZI/bin/
 
-      # 5) 上传固件产物
-      - name: Upload firmware (.apj)
+      # 7) 上传固件产物
+      - name: Upload firmware
         uses: actions/upload-artifact@v4
         with:
-          name: ardisub-mRoControlZeroClassic
-          path: ardupilot/build/mRoControlZeroClassic/bin/ardusub.apj
-          if-no-files-found: error
+          name: ardisub-LXB743ZI
+          path: |
+            ardupilot/build/LXB743ZI/bin/ardusub.apj
+            ardupilot/build/LXB743ZI/bin/ardusub.bin
+            ardupilot/Tools/bootloaders/LXB743ZI_bl.bin
+            ardupilot/Tools/bootloaders/LXB743ZI_bl.hex
+          if-no-files-found: warn
